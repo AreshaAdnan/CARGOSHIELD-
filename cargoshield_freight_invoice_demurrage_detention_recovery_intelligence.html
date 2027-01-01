@@ -1,0 +1,1184 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>CARGOSHIELD — Freight Invoice, Demurrage &amp; Detention Recovery Intelligence</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <style>
+      body {
+        background-color: #0b1118;
+        color: #e6edf3;
+        font-family: Inter, ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+        margin: 0;
+      }
+      .tabular-nums { font-variant-numeric: tabular-nums; }
+      @media print {
+        .no-print { display: none !important; }
+        body { background: #ffffff !important; color: #0f172a !important; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="root">
+      <div style="padding:24px;font-size:14px;color:#cbd5e1;">
+        Loading CARGOSHIELD interactive preview…
+      </div>
+    </div>
+
+    <script type="text/babel">
+      const { useState, useMemo, useEffect, Component } = React;
+
+      const STORAGE_KEY = "cargoshield_preview_state_v1";
+      const SCHEMA_VERSION = 1;
+      const SUPPORTED_CURRENCIES = ["USD", "GBP", "EUR", "AED", "SAR", "QAR"];
+      const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
+
+      // Hardcoded illustrative FX rates used ONLY when user explicitly toggles FX consolidation ON
+      const ILLUSTRATIVE_FX_TO_USD = {
+        USD: 1.0,
+        GBP: 1.27,
+        EUR: 1.09,
+        AED: 0.2723,
+        SAR: 0.2666,
+        QAR: 0.2747,
+      };
+
+      function sanitizeCsvCell(val) {
+        const s = String(val ?? "");
+        const safe = FORMULA_PREFIX_RE.test(s) ? "'" + s : s;
+        return '"' + safe.replace(/"/g, '""') + '"';
+      }
+
+      function parseDecimalToMinorStrict(raw, { allowNegative = false } = {}) {
+        if (raw === null || raw === undefined || typeof raw === "boolean") {
+          throw new Error("Monetary amount is required.");
+        }
+        if (typeof raw === "number") {
+          if (!Number.isFinite(raw)) throw new Error("Amount must be a finite number.");
+          const strNum = String(raw);
+          if (/e/i.test(strNum)) {
+            throw new Error(`Scientific notation is not allowed: "${strNum}".`);
+          }
+          const parts = strNum.split(".");
+          if (parts.length === 2 && parts[1].length > 2) {
+            throw new Error(`Amount "${strNum}" exceeds 2 decimal places.`);
+          }
+          return parseDecimalToMinorStrict(strNum, { allowNegative });
+        }
+
+        const input = String(raw).trim();
+        if (!input) throw new Error("Monetary amount is required.");
+        if (/\.\d*\./.test(input)) {
+          throw new Error(`Multiple decimal points are not allowed in "${input}".`);
+        }
+        if (input.includes(",")) {
+          const commaParts = input.split(",");
+          if (
+            commaParts.some((p) => p.length === 0) ||
+            !/^\d{1,3}(,\d{3})*(\.\d+)?$/.test(input.replace(/^-/, ""))
+          ) {
+            throw new Error(`Malformed comma formatting in "${input}".`);
+          }
+        }
+
+        const cleaned = input.replace(/,/g, "");
+        if (!/^-?\d+(\.\d+)?$/.test(cleaned)) {
+          throw new Error(`Invalid monetary value "${input}".`);
+        }
+        const neg = cleaned.startsWith("-");
+        if (neg && !allowNegative) {
+          throw new Error(`Negative amount is not allowed: "${input}".`);
+        }
+        const unsigned = neg ? cleaned.slice(1) : cleaned;
+        const [w, f = ""] = unsigned.split(".");
+        if (f.length > 2) {
+          throw new Error(`Amount "${input}" exceeds 2 decimal places (got ${f.length}).`);
+        }
+        const minor = Number(w) * 100 + Number(f.padEnd(2, "0"));
+        if (!Number.isSafeInteger(minor)) throw new Error("Amount exceeds safe integer bounds.");
+        return neg ? -minor : minor;
+      }
+
+      function safeAddMinor(a, b) {
+        if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b)) {
+          throw new Error("Monetary operand is not a safe integer.");
+        }
+        const sum = a + b;
+        if (!Number.isSafeInteger(sum)) {
+          throw new Error("Monetary aggregation exceeded safe integer bounds.");
+        }
+        return sum;
+      }
+
+      function formatMinor(minor, currency) {
+        const safeCurrency = SUPPORTED_CURRENCIES.includes(currency) ? currency : "USD";
+        return new Intl.NumberFormat("en-US", {
+          style: "currency",
+          currency: safeCurrency,
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        }).format((Number.isSafeInteger(minor) ? minor : 0) / 100);
+      }
+
+      function computeFingerprint(row) {
+        return [
+          String(row.invoiceRef || "").trim().toUpperCase(),
+          String(row.containerRef || "").trim().toUpperCase(),
+          String(row.carrier || "").trim().toUpperCase(),
+          String(row.currency || "").trim().toUpperCase(),
+          String(row.billedMinor ?? 0),
+          String(row.contractedMinor ?? 0),
+          String(row.chargeType || "").trim().toUpperCase(),
+        ].join("|");
+      }
+
+      function parseSimpleCsv(text) {
+        const lines = text
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        if (lines.length < 2) {
+          throw new Error("CSV must include a header row and at least one data row.");
+        }
+        const splitLine = (line) => {
+          const cols = [];
+          let cur = "";
+          let inQ = false;
+          for (let i = 0; i < line.length; i++) {
+            const ch = line[i];
+            if (ch === '"') {
+              if (inQ && line[i + 1] === '"') {
+                cur += '"';
+                i++;
+              } else {
+                inQ = !inQ;
+              }
+            } else if (ch === "," && !inQ) {
+              cols.push(cur.trim());
+              cur = "";
+            } else {
+              cur += ch;
+            }
+          }
+          cols.push(cur.trim());
+          return cols;
+        };
+        const headers = splitLine(lines[0]).map((h) => h.trim());
+        return lines.slice(1).map((line) => {
+          const vals = splitLine(line);
+          const obj = {};
+          headers.forEach((h, idx) => {
+            obj[h] = vals[idx] ?? "";
+          });
+          return obj;
+        });
+      }
+
+      const INITIAL_AUDITS = [
+        {
+          id: "CS-1001",
+          invoiceRef: "INV-MSK-88412",
+          containerRef: "MSCU7281940",
+          carrier: "Maersk Line",
+          corridor: "Shanghai → Jebel Ali (AEJEA)",
+          mode: "Ocean FCL",
+          chargeType: "Duplicate Detention Charge",
+          currency: "AED",
+          billedMinor: 1480000,
+          contractedMinor: 740000,
+          potentialOverchargeMinor: 740000,
+          verifiedDiscrepancyMinor: 740000,
+          disputeSubmittedMinor: 740000,
+          recoveredMinor: 0,
+          freeDaysAllowed: 14,
+          daysCharged: 22,
+          evidenceRef: "EIR_GateOut_88412.pdf p.2",
+          status: "DISPUTE_SUBMITTED",
+          verified: true,
+          notes: "Container billed twice for the same 8-day detention window.",
+        },
+        {
+          id: "CS-1002",
+          invoiceRef: "INV-HL-44109",
+          containerRef: "HLXU9023114",
+          carrier: "Hapag-Lloyd",
+          corridor: "Rotterdam (NLRTM) → Felixstowe (GBFXT)",
+          mode: "Ocean FCL",
+          chargeType: "Fuel Surcharge Above Tariff",
+          currency: "GBP",
+          billedMinor: 492000,
+          contractedMinor: 385000,
+          potentialOverchargeMinor: 107000,
+          verifiedDiscrepancyMinor: 107000,
+          disputeSubmittedMinor: 107000,
+          recoveredMinor: 62000,
+          freeDaysAllowed: 7,
+          daysCharged: 7,
+          evidenceRef: "RateCard_UK_Q1.pdf sec.4.2",
+          status: "PARTIALLY_RECOVERED",
+          verified: true,
+          notes: "BAF invoiced at 28% vs. capped contract tariff of 19%. Partial credit note issued.",
+        },
+        {
+          id: "CS-1003",
+          invoiceRef: "INV-CMA-91022",
+          containerRef: "CMAU3341098",
+          carrier: "CMA CGM",
+          corridor: "Antwerp (BEANR) → Doha (QAHMD)",
+          mode: "Ocean FCL",
+          chargeType: "Port Demurrage Past Free-Time",
+          currency: "QAR",
+          billedMinor: 2160000,
+          contractedMinor: 1200000,
+          potentialOverchargeMinor: 960000,
+          verifiedDiscrepancyMinor: 0,
+          disputeSubmittedMinor: 0,
+          recoveredMinor: 0,
+          freeDaysAllowed: 10,
+          daysCharged: 16,
+          evidenceRef: "",
+          status: "OPEN_AUDIT",
+          verified: false,
+          notes: "Awaiting customs hold release timestamp to attach evidence before claiming.",
+        },
+        {
+          id: "CS-1004",
+          invoiceRef: "INV-DHL-77105",
+          containerRef: "AWB-176-441920",
+          carrier: "DHL Global Forwarding",
+          corridor: "Frankfurt (FRA) → Riyadh (RUH)",
+          mode: "Air Freight",
+          chargeType: "Dimensional Weight Override",
+          currency: "SAR",
+          billedMinor: 3150000,
+          contractedMinor: 2640000,
+          potentialOverchargeMinor: 510000,
+          verifiedDiscrepancyMinor: 510000,
+          disputeSubmittedMinor: 0,
+          recoveredMinor: 0,
+          freeDaysAllowed: 0,
+          daysCharged: 0,
+          evidenceRef: "AWB_PackingList_77105.pdf p.1",
+          status: "VERIFIED_READY",
+          verified: true,
+          notes: "Verified against pallet dimensions; ready to submit recovery claim.",
+        },
+        {
+          id: "CS-1005",
+          invoiceRef: "INV-MSC-55290",
+          containerRef: "MSMU6104921",
+          carrier: "MSC",
+          corridor: "Valencia (ESVLC) → London Gateway (GBLGP)",
+          mode: "Ocean FCL",
+          chargeType: "Peak Season Surcharge Discrepancy",
+          currency: "EUR",
+          billedMinor: 680000,
+          contractedMinor: 590000,
+          potentialOverchargeMinor: 90000,
+          verifiedDiscrepancyMinor: 0,
+          disputeSubmittedMinor: 0,
+          recoveredMinor: 0,
+          freeDaysAllowed: 7,
+          daysCharged: 7,
+          evidenceRef: "Contract_Addendum_EU.pdf p.5",
+          status: "OPEN_AUDIT",
+          verified: false,
+          notes: "Unverified surcharge trigger; review contract notice clause.",
+        },
+        {
+          id: "CS-1006",
+          invoiceRef: "INV-ONE-30911",
+          containerRef: "ONEU5521004",
+          carrier: "ONE Line",
+          corridor: "Busan (KRPUS) → Long Beach (USLGB)",
+          mode: "Ocean FCL",
+          chargeType: "Chassis Split Fee",
+          currency: "USD",
+          billedMinor: 145000,
+          contractedMinor: 95000,
+          potentialOverchargeMinor: 50000,
+          verifiedDiscrepancyMinor: 50000,
+          disputeSubmittedMinor: 50000,
+          recoveredMinor: 50000,
+          freeDaysAllowed: 5,
+          daysCharged: 5,
+          evidenceRef: "CreditNote_ONE_30911.pdf",
+          status: "RECOVERED",
+          verified: true,
+          notes: "Full overcharge recovered via carrier credit note.",
+        },
+      ];
+
+      function validatePersistedState() {
+        try {
+          if (typeof localStorage === "undefined") {
+            return { data: null, notice: "Browser localStorage unavailable; using in-memory demo data." };
+          }
+          const raw = localStorage.getItem(STORAGE_KEY);
+          if (!raw) return { data: null, notice: null };
+          const parsed = JSON.parse(raw);
+          if (!parsed || parsed.version !== SCHEMA_VERSION || !Array.isArray(parsed.audits)) {
+            return { data: null, notice: "Saved demo state invalid or outdated; loaded clean synthetic seed data." };
+          }
+          const valid = parsed.audits.filter(
+            (r) =>
+              r &&
+              typeof r.id === "string" &&
+              typeof r.invoiceRef === "string" &&
+              SUPPORTED_CURRENCIES.includes(r.currency) &&
+              Number.isSafeInteger(r.billedMinor) &&
+              Number.isSafeInteger(r.contractedMinor) &&
+              Number.isSafeInteger(r.potentialOverchargeMinor) &&
+              Number.isSafeInteger(r.verifiedDiscrepancyMinor) &&
+              Number.isSafeInteger(r.disputeSubmittedMinor) &&
+              Number.isSafeInteger(r.recoveredMinor)
+          );
+          if (valid.length === 0) {
+            return { data: null, notice: "No valid rows found in saved state; restored synthetic seed data." };
+          }
+          return {
+            data: {
+              audits: valid,
+              auditLog: Array.isArray(parsed.auditLog) ? parsed.auditLog : [],
+            },
+            notice: "Restored validated localStorage demo session (non-production).",
+          };
+        } catch {
+          return { data: null, notice: "Corrupted localStorage JSON detected; restored synthetic seed data." };
+        }
+      }
+
+      class ErrorBoundary extends Component {
+        constructor(props) {
+          super(props);
+          this.state = { hasError: false, error: null };
+        }
+        static getDerivedStateFromError(error) {
+          return { hasError: true, error };
+        }
+        render() {
+          if (this.state.hasError) {
+            return (
+              <div className="p-8 m-6 rounded border border-rose-500/40 bg-rose-950/40 text-rose-200 text-sm">
+                Application ErrorBoundary caught an error: {String(this.state.error?.message || this.state.error)}
+              </div>
+            );
+          }
+          return this.props.children;
+        }
+      }
+
+      function App() {
+        const loaded = useMemo(() => validatePersistedState(), []);
+
+        const [nav, setNav] = useState("command");
+        const [audits, setAudits] = useState(loaded.data?.audits || INITIAL_AUDITS);
+        const [auditLog, setAuditLog] = useState(
+          loaded.data?.auditLog || [
+            { id: "LOG-1", ts: "2027-01-01 16:00 UTC", actor: "System Seed", action: "Loaded 6 synthetic freight audit records" },
+          ]
+        );
+
+        const [filters, setFilters] = useState({
+          search: "",
+          currency: "ALL",
+          status: "ALL",
+          carrier: "ALL",
+        });
+        const [useFxUsd, setUseFxUsd] = useState(false);
+
+        const [banner, setBanner] = useState(loaded.notice ? { type: "info", text: loaded.notice } : null);
+        const [confirmReset, setConfirmReset] = useState(false);
+        const [recoveryInputMap, setRecoveryInputMap] = useState({});
+
+        const [newRow, setNewRow] = useState({
+          invoiceRef: "",
+          containerRef: "",
+          carrier: "Maersk Line",
+          corridor: "Rotterdam → Jebel Ali",
+          chargeType: "Detention Charge",
+          currency: "USD",
+          billed: "1200.00",
+          contracted: "850.00",
+          freeDaysAllowed: "7",
+          daysCharged: "10",
+          evidenceRef: "",
+        });
+
+        const [importPayload, setImportPayload] = useState(
+          JSON.stringify(
+            [
+              {
+                invoiceRef: "INV-MSK-88412",
+                containerRef: "MSCU7281940",
+                carrier: "Maersk Line",
+                chargeType: "Duplicate Detention Charge",
+                currency: "AED",
+                billed: "19000.00",
+                contracted: "7400.00",
+                evidenceRef: "EIR_Updated.pdf",
+              },
+              {
+                invoiceRef: "INV-ZIM-66012",
+                containerRef: "ZIMU4410982",
+                carrier: "ZIM",
+                chargeType: "Fuel Surcharge Above Tariff",
+                currency: "USD",
+                billed: "2400.00",
+                contracted: "1850.00",
+                evidenceRef: "Tariff_2027.pdf p.4",
+              },
+              {
+                invoiceRef: "INV-BAD-00001",
+                containerRef: "BADU0000001",
+                carrier: "TestCarrier",
+                chargeType: "Bad Decimal",
+                currency: "EUR",
+                billed: "100.123",
+                contracted: "80.00",
+                evidenceRef: "",
+              },
+            ],
+            null,
+            2
+          )
+        );
+        const [importReport, setImportReport] = useState(null);
+
+        useEffect(() => {
+          try {
+            if (typeof localStorage === "undefined") return;
+            localStorage.setItem(
+              STORAGE_KEY,
+              JSON.stringify({ version: SCHEMA_VERSION, audits, auditLog })
+            );
+          } catch {
+            setBanner({ type: "error", text: "Unable to persist to localStorage; changes remain in memory only." });
+          }
+        }, [audits, auditLog]);
+
+        function logAction(actor, action) {
+          setAuditLog((prev) => [
+            { id: `LOG-${prev.length + 1}`, ts: new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC", actor, action },
+            ...prev,
+          ]);
+        }
+
+        function resetFilters() {
+          setFilters({ search: "", currency: "ALL", status: "ALL", carrier: "ALL" });
+          setBanner({ type: "info", text: "All global filters cleared." });
+        }
+
+        const carriers = useMemo(
+          () => Array.from(new Set(audits.map((a) => a.carrier))).sort(),
+          [audits]
+        );
+
+        const filteredAudits = useMemo(() => {
+          const q = filters.search.trim().toLowerCase();
+          return audits.filter((a) => {
+            if (filters.currency !== "ALL" && a.currency !== filters.currency) return false;
+            if (filters.status !== "ALL" && a.status !== filters.status) return false;
+            if (filters.carrier !== "ALL" && a.carrier !== filters.carrier) return false;
+            if (q) {
+              const hay = `${a.id} ${a.invoiceRef} ${a.containerRef} ${a.carrier} ${a.corridor} ${a.chargeType} ${a.evidenceRef}`.toLowerCase();
+              if (!hay.includes(q)) return false;
+            }
+            return true;
+          });
+        }, [audits, filters]);
+
+        const ledgers = useMemo(() => {
+          const map = {};
+          for (const a of filteredAudits) {
+            const curr = useFxUsd ? "USD" : a.currency;
+            const rate = useFxUsd ? ILLUSTRATIVE_FX_TO_USD[a.currency] : 1;
+            const conv = (m) => Math.round(m * rate);
+            const b = map[curr] || {
+              billedMinor: 0,
+              contractedMinor: 0,
+              potentialOverchargeMinor: 0,
+              verifiedDiscrepancyMinor: 0,
+              disputeSubmittedMinor: 0,
+              recoveredMinor: 0,
+              openBalanceMinor: 0,
+              count: 0,
+            };
+            b.billedMinor = safeAddMinor(b.billedMinor, conv(a.billedMinor));
+            b.contractedMinor = safeAddMinor(b.contractedMinor, conv(a.contractedMinor));
+            b.potentialOverchargeMinor = safeAddMinor(b.potentialOverchargeMinor, conv(a.potentialOverchargeMinor));
+            b.verifiedDiscrepancyMinor = safeAddMinor(b.verifiedDiscrepancyMinor, conv(a.verifiedDiscrepancyMinor));
+            b.disputeSubmittedMinor = safeAddMinor(b.disputeSubmittedMinor, conv(a.disputeSubmittedMinor));
+            b.recoveredMinor = safeAddMinor(b.recoveredMinor, conv(a.recoveredMinor));
+            const open = Math.max(0, conv(a.disputeSubmittedMinor) - conv(a.recoveredMinor));
+            b.openBalanceMinor = safeAddMinor(b.openBalanceMinor, open);
+            b.count += 1;
+            map[curr] = b;
+          }
+          return map;
+        }, [filteredAudits, useFxUsd]);
+
+        const activeCurrencies = (useFxUsd ? ["USD"] : SUPPORTED_CURRENCIES).filter((c) => Boolean(ledgers[c]));
+
+        function handleToggleVerify(id) {
+          const target = audits.find((a) => a.id === id);
+          if (!target) return;
+          if (target.status === "CONFLICT_QUARANTINED") {
+            setBanner({ type: "error", text: `Blocked: ${id} is quarantined due to conflicting import data.` });
+            return;
+          }
+          const nextVerified = !target.verified;
+          setAudits((prev) =>
+            prev.map((a) => {
+              if (a.id !== id) return a;
+              return {
+                ...a,
+                verified: nextVerified,
+                verifiedDiscrepancyMinor: nextVerified ? a.potentialOverchargeMinor : 0,
+                status: nextVerified
+                  ? a.disputeSubmittedMinor > 0
+                    ? a.status
+                    : "VERIFIED_READY"
+                  : a.disputeSubmittedMinor > 0
+                  ? a.status
+                  : "OPEN_AUDIT",
+              };
+            })
+          );
+          logAction("Audit Lead", `${nextVerified ? "Verified" : "Unverified"} discrepancy on ${id}`);
+          setBanner({ type: "info", text: `${id} marked ${nextVerified ? "Verified" : "Unverified"}.` });
+        }
+
+        function handleSubmitClaim(id) {
+          const target = audits.find((a) => a.id === id);
+          if (!target) return;
+          if (target.status === "CONFLICT_QUARANTINED") {
+            setBanner({ type: "error", text: `Claim blocked: ${id} is quarantined due to a duplicate conflict.` });
+            return;
+          }
+          if (!String(target.evidenceRef || "").trim()) {
+            setBanner({
+              type: "error",
+              text: `Claim blocked on ${id}: attach an evidence reference (EIR, rate card, AWB, or customs timestamp) before submitting.`,
+            });
+            return;
+          }
+          if (!target.verified || target.verifiedDiscrepancyMinor <= 0) {
+            setBanner({
+              type: "error",
+              text: `Claim blocked on ${id}: verify the discrepancy against the contracted tariff before submitting a claim.`,
+            });
+            return;
+          }
+          if (target.disputeSubmittedMinor > 0) {
+            setBanner({ type: "error", text: `Claim already submitted for ${id}.` });
+            return;
+          }
+          setAudits((prev) =>
+            prev.map((a) =>
+              a.id === id
+                ? { ...a, disputeSubmittedMinor: a.verifiedDiscrepancyMinor, status: "DISPUTE_SUBMITTED" }
+                : a
+            )
+          );
+          logAction("Logistics Director", `Submitted recovery claim of ${formatMinor(target.verifiedDiscrepancyMinor, target.currency)} on ${id}`);
+          setBanner({ type: "info", text: `Submitted claim of ${formatMinor(target.verifiedDiscrepancyMinor, target.currency)} for ${id}.` });
+        }
+
+        function handleRecordRecovery(id) {
+          const target = audits.find((a) => a.id === id);
+          if (!target) return;
+          if (target.disputeSubmittedMinor <= 0) {
+            setBanner({ type: "error", text: `Recovery blocked on ${id}: submit a recovery claim before recording collected cash.` });
+            return;
+          }
+          const raw = recoveryInputMap[id] ?? "";
+          let amtMinor;
+          try {
+            amtMinor = parseDecimalToMinorStrict(raw, { allowNegative: false });
+            if (amtMinor <= 0) throw new Error("Recovery amount must be greater than zero.");
+          } catch (err) {
+            setBanner({ type: "error", text: err.message });
+            return;
+          }
+          const openBalance = target.disputeSubmittedMinor - target.recoveredMinor;
+          if (amtMinor > openBalance) {
+            setBanner({
+              type: "error",
+              text: `Blocked: collected cash (${formatMinor(amtMinor, target.currency)}) exceeds open claim balance (${formatMinor(openBalance, target.currency)}).`,
+            });
+            return;
+          }
+          const nextRecovered = safeAddMinor(target.recoveredMinor, amtMinor);
+          const nextOpen = target.disputeSubmittedMinor - nextRecovered;
+          setAudits((prev) =>
+            prev.map((a) =>
+              a.id === id
+                ? {
+                    ...a,
+                    recoveredMinor: nextRecovered,
+                    status: nextOpen === 0 ? "RECOVERED" : "PARTIALLY_RECOVERED",
+                  }
+                : a
+            )
+          );
+          setRecoveryInputMap((m) => ({ ...m, [id]: "" }));
+          logAction("CFO / Treasury", `Recorded recovery ${formatMinor(amtMinor, target.currency)} on ${id}`);
+          setBanner({ type: "info", text: `Recorded ${formatMinor(amtMinor, target.currency)} recovered cash on ${id}.` });
+        }
+
+        function handleAddAuditRow(e) {
+          e.preventDefault();
+          const inv = newRow.invoiceRef.trim().toUpperCase();
+          const ctr = newRow.containerRef.trim().toUpperCase();
+          if (!inv || !ctr) {
+            setBanner({ type: "error", text: "Invoice reference and container/AWB reference are required." });
+            return;
+          }
+          if (audits.some((a) => a.invoiceRef.toUpperCase() === inv && a.containerRef.toUpperCase() === ctr)) {
+            setBanner({ type: "error", text: `Duplicate invoice/container reference (${inv} / ${ctr}) blocked.` });
+            return;
+          }
+          let billedMinor, contractedMinor;
+          try {
+            billedMinor = parseDecimalToMinorStrict(newRow.billed, { allowNegative: false });
+            contractedMinor = parseDecimalToMinorStrict(newRow.contracted, { allowNegative: false });
+            if (billedMinor <= 0 || contractedMinor < 0) throw new Error("Billed must be positive and contracted non-negative.");
+          } catch (err) {
+            setBanner({ type: "error", text: err.message });
+            return;
+          }
+          const over = Math.max(0, billedMinor - contractedMinor);
+          const id = `CS-${1000 + audits.length + 1}`;
+          const rec = {
+            id,
+            invoiceRef: inv,
+            containerRef: ctr,
+            carrier: newRow.carrier.trim() || "Unknown Carrier",
+            corridor: newRow.corridor.trim() || "N/A",
+            mode: "Ocean FCL",
+            chargeType: newRow.chargeType.trim() || "Tariff Discrepancy",
+            currency: newRow.currency,
+            billedMinor,
+            contractedMinor,
+            potentialOverchargeMinor: over,
+            verifiedDiscrepancyMinor: 0,
+            disputeSubmittedMinor: 0,
+            recoveredMinor: 0,
+            freeDaysAllowed: Number(newRow.freeDaysAllowed) || 0,
+            daysCharged: Number(newRow.daysCharged) || 0,
+            evidenceRef: newRow.evidenceRef.trim(),
+            status: "OPEN_AUDIT",
+            verified: false,
+            notes: "Added manually in demo session.",
+          };
+          setAudits((prev) => [rec, ...prev]);
+          logAction("Analyst", `Added freight audit row ${id} (${inv})`);
+          setNewRow({ ...newRow, invoiceRef: "", containerRef: "", evidenceRef: "" });
+          setBanner({ type: "info", text: `Added audit row ${id} (${formatMinor(over, rec.currency)} potential overcharge).` });
+        }
+
+        function handleBatchImport() {
+          let rows;
+          try {
+            const trimmed = importPayload.trim();
+            if (!trimmed) throw new Error("Import payload is empty.");
+            if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+              const p = JSON.parse(trimmed);
+              rows = Array.isArray(p) ? p : [p];
+            } else {
+              rows = parseSimpleCsv(trimmed);
+            }
+          } catch (err) {
+            setImportReport({ error: `Malformed import: ${err.message}`, accepted: 0, rejected: [], quarantined: [] });
+            return;
+          }
+
+          const accepted = [];
+          const rejected = [];
+          const quarantined = [];
+          const nextAudits = [...audits];
+          const existingByKey = new Map(
+            nextAudits.map((a) => [`${a.invoiceRef.toUpperCase()}::${a.containerRef.toUpperCase()}`, a])
+          );
+          const batchKeys = new Map();
+
+          rows.forEach((r, idx) => {
+            const rowNum = idx + 1;
+            const inv = String(r?.invoiceRef || "").trim().toUpperCase();
+            const ctr = String(r?.containerRef || "").trim().toUpperCase();
+            const curr = String(r?.currency || "").trim().toUpperCase();
+            if (!inv || !ctr) {
+              rejected.push({ rowNum, reason: "Missing invoiceRef or containerRef." });
+              return;
+            }
+            if (!SUPPORTED_CURRENCIES.includes(curr)) {
+              rejected.push({ rowNum, reason: `Unsupported currency "${curr}".` });
+              return;
+            }
+            let billedMinor, contractedMinor;
+            try {
+              billedMinor = parseDecimalToMinorStrict(r?.billed, { allowNegative: false });
+              contractedMinor = parseDecimalToMinorStrict(r?.contracted, { allowNegative: false });
+              if (billedMinor <= 0) throw new Error("Billed amount must be positive.");
+            } catch (err) {
+              rejected.push({ rowNum, reason: err.message });
+              return;
+            }
+
+            const candidate = {
+              id: `CS-IMP-${Date.now().toString().slice(-4)}-${rowNum}`,
+              invoiceRef: inv,
+              containerRef: ctr,
+              carrier: String(r?.carrier || "Imported Carrier"),
+              corridor: String(r?.corridor || "Imported Lane"),
+              mode: "Ocean FCL",
+              chargeType: String(r?.chargeType || "Tariff Overcharge"),
+              currency: curr,
+              billedMinor,
+              contractedMinor,
+              potentialOverchargeMinor: Math.max(0, billedMinor - contractedMinor),
+              verifiedDiscrepancyMinor: 0,
+              disputeSubmittedMinor: 0,
+              recoveredMinor: 0,
+              freeDaysAllowed: 7,
+              daysCharged: 7,
+              evidenceRef: String(r?.evidenceRef || "").trim(),
+              status: "OPEN_AUDIT",
+              verified: false,
+              notes: "Imported via batch workbench.",
+            };
+
+            const key = `${inv}::${ctr}`;
+            const fp = computeFingerprint(candidate);
+
+            if (batchKeys.has(key)) {
+              if (batchKeys.get(key) === fp) {
+                rejected.push({ rowNum, reason: `Duplicate row in same batch (${key}).` });
+              } else {
+                quarantined.push({ key, reason: `Conflicting duplicate in same batch (${key}); quarantined.` });
+              }
+              return;
+            }
+            batchKeys.set(key, fp);
+
+            const prev = existingByKey.get(key);
+            if (prev) {
+              if (computeFingerprint(prev) === fp) {
+                rejected.push({ rowNum, reason: `Identical to existing record (${key}); skipped.` });
+              } else {
+                quarantined.push({
+                  key,
+                  reason: `Conflict with existing ${prev.id} (${key}); quarantined instead of overwriting.`,
+                });
+                const i = nextAudits.findIndex((x) => x.id === prev.id);
+                if (i >= 0) nextAudits[i] = { ...prev, status: "CONFLICT_QUARANTINED", verified: false };
+              }
+              return;
+            }
+
+            existingByKey.set(key, candidate);
+            nextAudits.unshift(candidate);
+            accepted.push(candidate.id);
+          });
+
+          setAudits(nextAudits);
+          setImportReport({ accepted: accepted.length, rejected, quarantined });
+          logAction("Analyst", `Batch import: ${accepted.length} accepted, ${quarantined.length} quarantined, ${rejected.length} rejected`);
+        }
+
+        function exportFilteredCsv() {
+          const headers = [
+            "filter_currency", "filter_status", "filter_carrier", "filter_search",
+            "id", "invoiceRef", "containerRef", "carrier", "chargeType", "currency",
+            "billedTotal", "contractedTotal", "potentialOvercharge", "verifiedDiscrepancy",
+            "disputeSubmitted", "recoveredCash", "openBalance", "status", "evidenceRef",
+          ];
+          const lines = [
+            headers.map(sanitizeCsvCell).join(","),
+            ...filteredAudits.map((a) => {
+              const open = Math.max(0, a.disputeSubmittedMinor - a.recoveredMinor);
+              return [
+                filters.currency, filters.status, filters.carrier, filters.search,
+                a.id, a.invoiceRef, a.containerRef, a.carrier, a.chargeType, a.currency,
+                (a.billedMinor / 100).toFixed(2),
+                (a.contractedMinor / 100).toFixed(2),
+                (a.potentialOverchargeMinor / 100).toFixed(2),
+                (a.verifiedDiscrepancyMinor / 100).toFixed(2),
+                (a.disputeSubmittedMinor / 100).toFixed(2),
+                (a.recoveredMinor / 100).toFixed(2),
+                (open / 100).toFixed(2),
+                a.status, a.evidenceRef,
+              ].map(sanitizeCsvCell).join(",");
+            }),
+          ];
+          const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `cargoshield-audit-${new Date().toISOString().slice(0, 10)}.csv`;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          logAction("Executive", `Exported ${filteredAudits.length} filtered audit rows to CSV`);
+        }
+
+        function performReset() {
+          try {
+            if (typeof localStorage !== "undefined") localStorage.removeItem(STORAGE_KEY);
+          } catch {}
+          setAudits(INITIAL_AUDITS);
+          setAuditLog([
+            { id: "LOG-1", ts: new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC", actor: "System Reset", action: "Restored synthetic demo dataset" },
+          ]);
+          setImportReport(null);
+          setConfirmReset(false);
+          setBanner({ type: "info", text: "Synthetic demonstration data reset to initial seed state." });
+        }
+
+        const navItems = [
+          ["command", "Command Centre"],
+          ["queue", "Shipment Audit Queue"],
+          ["matcher", "Rate Card vs. Invoice Matcher"],
+          ["demurrage", "Demurrage & Detention Claims"],
+          ["disputes", "Dispute & Recovery Tracker"],
+          ["importer", "CSV/JSON Batch Importer"],
+          ["report", "Executive Report"],
+          ["limits", "Demo Scope & Limits"],
+        ];
+
+        return (
+          <div className="min-h-screen flex flex-col">
+            <div className="bg-amber-950/60 border-b border-amber-500/40 px-4 py-2 text-xs text-amber-200 flex flex-wrap justify-between items-center gap-2">
+              <span>
+                <strong>SYNTHETIC DEMONSTRATION DATA — NOT REAL CUSTOMER DATA</strong> · Static <code>localStorage</code> sales demo only (not legal/audit advice, not production auth/DB/ERP sync).
+              </span>
+              <button type="button" onClick={() => setConfirmReset(true)} className="underline hover:text-white">Reset Demo Data</button>
+            </div>
+
+            {confirmReset && (
+              <div className="bg-slate-950 border-b border-amber-500/50 px-4 py-3 text-xs flex flex-wrap justify-between items-center gap-2">
+                <span>Confirm reset: discard local changes and restore synthetic CARGOSHIELD seed data?</span>
+                <div className="flex gap-2">
+                  <button type="button" onClick={performReset} className="bg-rose-700 hover:bg-rose-600 text-white px-3 py-1 rounded">Confirm Reset</button>
+                  <button type="button" onClick={() => setConfirmReset(false)} className="bg-slate-800 hover:bg-slate-700 px-3 py-1 rounded">Cancel</button>
+                </div>
+              </div>
+            )}
+
+            {banner && (
+              <div className={`px-4 py-2 text-xs border-b flex justify-between items-center ${banner.type === "error" ? "bg-rose-950/70 border-rose-500/50 text-rose-200" : "bg-teal-950/60 border-teal-500/40 text-teal-200"}`}>
+                <span>{banner.text}</span>
+                <button type="button" onClick={() => setBanner(null)} className="underline ml-4">Dismiss</button>
+              </div>
+            )}
+
+            <div className="flex flex-1 flex-col lg:flex-row">
+              <aside className="no-print w-full lg:w-64 bg-slate-950 border-b lg:border-b-0 lg:border-r border-slate-800 p-4 space-y-1">
+                <div className="mb-4">
+                  <div className="text-sm font-bold tracking-wider text-teal-400">CARGOSHIELD</div>
+                  <div className="text-[11px] text-slate-400">Freight &amp; Demurrage Recovery (UK / EU / GCC)</div>
+                </div>
+                {navItems.map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setNav(key)}
+                    className={`w-full text-left px-3 py-2 rounded text-xs font-medium transition ${
+                      nav === key ? "bg-teal-950 text-teal-200 border border-teal-600/50" : "text-slate-300 hover:bg-slate-900"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </aside>
+
+              <main className="flex-1 p-4 sm:p-6 space-y-6">
+                <section className="no-print grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-6 gap-3 bg-slate-900/70 border border-slate-800 p-3 rounded">
+                  <input
+                    aria-label="Search audits"
+                    value={filters.search}
+                    onChange={(e) => setFilters({ ...filters, search: e.target.value })}
+                    placeholder="Search invoice, container..."
+                    className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-xs"
+                  />
+                  <select aria-label="Currency filter" value={filters.currency} onChange={(e) => setFilters({ ...filters, currency: e.target.value })} className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-xs">
+                    <option value="ALL">All Currencies</option>
+                    {SUPPORTED_CURRENCIES.map((c) => <option key={c} value={c}>{c}</option>)}
+                  </select>
+                  <select aria-label="Status filter" value={filters.status} onChange={(e) => setFilters({ ...filters, status: e.target.value })} className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-xs">
+                    <option value="ALL">All Statuses</option>
+                    <option value="OPEN_AUDIT">OPEN_AUDIT</option>
+                    <option value="VERIFIED_READY">VERIFIED_READY</option>
+                    <option value="DISPUTE_SUBMITTED">DISPUTE_SUBMITTED</option>
+                    <option value="PARTIALLY_RECOVERED">PARTIALLY_RECOVERED</option>
+                    <option value="RECOVERED">RECOVERED</option>
+                    <option value="CONFLICT_QUARANTINED">CONFLICT_QUARANTINED</option>
+                    <option value="REJECTED_ZERO_TEST">REJECTED_ZERO_TEST (0-Result Test)</option>
+                  </select>
+                  <select aria-label="Carrier filter" value={filters.carrier} onChange={(e) => setFilters({ ...filters, carrier: e.target.value })} className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 text-xs">
+                    <option value="ALL">All Carriers</option>
+                    {carriers.map((c) => <option key={c} value={c}>{c}</option>)}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => setUseFxUsd((v) => !v)}
+                    className={`rounded px-2.5 py-1.5 text-xs border ${useFxUsd ? "border-teal-500 bg-teal-950 text-teal-200" : "border-slate-700 bg-slate-950 text-slate-300"}`}
+                  >
+                    {useFxUsd ? "FX: Consolidated USD (Illustrative)" : "FX: Unblended Ledgers"}
+                  </button>
+                  <div className="flex gap-2">
+                    <button type="button" onClick={resetFilters} className="flex-1 bg-slate-800 hover:bg-slate-700 rounded px-2.5 py-1.5 text-xs">Reset Filters</button>
+                    <button type="button" onClick={exportFilteredCsv} className="flex-1 bg-teal-700 hover:bg-teal-600 text-white rounded px-2.5 py-1.5 text-xs font-medium">CSV ({filteredAudits.length})</button>
+                  </div>
+                </section>
+
+                {nav === "command" && (
+                  <section className="space-y-4">
+                    <div className="flex flex-wrap justify-between items-baseline gap-2">
+                      <h1 className="text-lg font-semibold">Command Centre</h1>
+                      <span className="text-xs text-slate-400">
+                        {useFxUsd ? "Explicit illustrative FX toggle ON (converted to USD)." : "Default unblended currency ledgers — zero silent FX mixing."}
+                      </span>
+                    </div>
+                    {activeCurrencies.length === 0 ? (
+                      <div className="p-8 border border-slate-800 rounded bg-slate-900/50 text-center text-sm text-slate-400">
+                        No audit records match the active filter combination. Click <strong>Reset Filters</strong> to restore view.
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                        {activeCurrencies.map((curr) => {
+                          const b = ledgers[curr];
+                          return (
+                            <div key={curr} className="bg-slate-900 border border-slate-800 rounded p-4 space-y-3 text-xs tabular-nums">
+                              <div className="flex justify-between border-b border-slate-800 pb-2">
+                                <span className="font-semibold text-teal-300">{curr} Recovery Ledger</span>
+                                <span className="text-slate-400">{b.count} shipment(s)</span>
+                              </div>
+                              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                                <div><span className="text-slate-400 block">Billed Total</span>{formatMinor(b.billedMinor, curr)}</div>
+                                <div><span className="text-slate-400 block">Contracted/Allowed</span>{formatMinor(b.contractedMinor, curr)}</div>
+                                <div><span className="text-slate-400 block">Potential Overcharge</span>{formatMinor(b.potentialOverchargeMinor, curr)}</div>
+                                <div><span className="text-slate-400 block">Verified Discrepancy</span>{formatMinor(b.verifiedDiscrepancyMinor, curr)}</div>
+                                <div><span className="text-slate-400 block">Dispute Submitted</span>{formatMinor(b.disputeSubmittedMinor, curr)}</div>
+                                <div><span className="text-slate-400 block text-teal-300">Recovered Cash</span><span className="text-teal-300 font-semibold">{formatMinor(b.recoveredMinor, curr)}</span></div>
+                                <div className="col-span-2"><span className="text-slate-400 block">Open Balance (Claimed − Recovered)</span>{formatMinor(b.openBalanceMinor, curr)}</div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {nav === "queue" && (
+                  <section className="space-y-4 text-xs">
+                    <h2 className="text-base font-semibold">Shipment Audit Queue</h2>
+                    <form onSubmit={handleAddAuditRow} className="bg-slate-900 border border-slate-800 rounded p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+                      <input value={newRow.invoiceRef} onChange={(e) => setNewRow({ ...newRow, invoiceRef: e.target.value })} placeholder="Invoice Ref (e.g. INV-991)" className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5" />
+                      <input value={newRow.containerRef} onChange={(e) => setNewRow({ ...newRow, containerRef: e.target.value })} placeholder="Container / AWB" className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5" />
+                      <input value={newRow.carrier} onChange={(e) => setNewRow({ ...newRow, carrier: e.target.value })} placeholder="Carrier" className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5" />
+                      <select value={newRow.currency} onChange={(e) => setNewRow({ ...newRow, currency: e.target.value })} className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5">
+                        {SUPPORTED_CURRENCIES.map((c) => <option key={c} value={c}>{c}</option>)}
+                      </select>
+                      <input value={newRow.billed} onChange={(e) => setNewRow({ ...newRow, billed: e.target.value })} placeholder="Billed amount" className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 tabular-nums" />
+                      <input value={newRow.contracted} onChange={(e) => setNewRow({ ...newRow, contracted: e.target.value })} placeholder="Contracted amount" className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5 tabular-nums" />
+                      <input value={newRow.evidenceRef} onChange={(e) => setNewRow({ ...newRow, evidenceRef: e.target.value })} placeholder="Evidence ref (optional)" className="bg-slate-950 border border-slate-700 rounded px-2.5 py-1.5" />
+                      <button type="submit" className="bg-teal-700 hover:bg-teal-600 text-white rounded px-3 py-1.5 font-medium">Add Audit Row</button>
+                    </form>
+
+                    {filteredAudits.length === 0 ? (
+                      <div className="p-8 border border-slate-800 rounded text-center text-slate-400">No shipments match current filters.</div>
+                    ) : (
+                      <div className="overflow-x-auto border border-slate-800 rounded">
+                        <table className="w-full text-left tabular-nums">
+                          <thead className="bg-slate-900 text-slate-400">
+                            <tr>
+                              <th className="p-3">ID / Invoice</th>
+                              <th className="p-3">Carrier / Charge</th>
+                              <th className="p-3">Evidence</th>
+                              <th className="p-3 text-right">Billed</th>
+                              <th className="p-3 text-right">Allowed</th>
+                              <th className="p-3 text-right">Overcharge</th>
+                              <th className="p-3">Status</th>
+                              <th className="p-3">Action</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-800">
+                            {filteredAudits.map((a) => (
+                              <tr key={a.id}>
+                                <td className="p-3"><div className="font-mono">{a.id}</div><div className="text-slate-400">{a.invoiceRef} · {a.containerRef}</div></td>
+                                <td className="p-3"><div>{a.carrier}</div><div className="text-slate-400">{a.chargeType}</div></td>
+                                <td className="p-3">{a.evidenceRef || <span className="text-amber-300">Missing</span>}</td>
+                                <td className="p-3 text-right">{formatMinor(a.billedMinor, a.currency)}</td>
+                                <td className="p-3 text-right">{formatMinor(a.contractedMinor, a.currency)}</td>
+                                <td className="p-3 text-right text-amber-300">{formatMinor(a.potentialOverchargeMinor, a.currency)}</td>
+                                <td className="p-3">{a.status}</td>
+                                <td className="p-3">
+                                  <button type="button" onClick={() => handleToggleVerify(a.id)} className={`px-2.5 py-1 rounded border ${a.verified ? "border-teal-500 text-teal-300" : "border-slate-600 text-slate-300"}`}>
+                                    {a.verified ? "Verified" : "Verify"}
+                                  </button>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {nav === "matcher" && (
+                  <section className="space-y-3 text-xs">
+                    <h2 className="text-base font-semibold">Rate Card vs. Invoice Matcher</h2>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {filteredAudits.map((a) => (
+                        <div key={a.id} className="bg-slate-900 border border-slate-800 rounded p-4 space-y-2 tabular-nums">
+                          <div className="flex justify-between font-semibold">
+                            <span>{a.invoiceRef} ({a.carrier})</span>
+                            <span className="text-amber-300">Variance: {formatMinor(a.potentialOverchargeMinor, a.currency)}</span>
+                          </div>
+                          <div className="text-slate-400">{a.corridor} · {a.chargeType}</div>
+                          <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-800">
+                            <div><span className="text-slate-400 block">Invoiced</span>{formatMinor(a.billedMinor, a.currency)}</div>
+                            <div><span className="text-slate-400 block">Tariff Cap</span>{formatMinor(a.contractedMinor, a.currency)}</div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                )}
+
+                {nav === "demurrage" && (
+                  <section className="space-y-3 text-xs">
+                    <h2 className="text-base font-semibold">Demurrage &amp; Detention Claims</h2>
+                    {filteredAudits.filter((a) => a.freeDaysAllowed > 0 || a.chargeType.toLowerCase().includes("demurrage") || a.chargeType.toLowerCase().includes("detention")).map((a) => (
+                      <div key={a.id} className="bg-slate-900 border border-slate-800 rounded p-4 flex flex-wrap justify-between items-center gap-3 tabular-nums">
+                        <div>
+                          <div className="font-semibold">{a.containerRef} — {a.chargeType} ({a.carrier})</div>
+                          <div className="text-slate-400">Free Time: {a.freeDaysAllowed}d · Charged: {a.daysCharged}d · Excess: {Math.max(0, a.daysCharged - a.freeDaysAllowed)}d · Evidence: {a.evidenceRef || "MISSING"}</div>
+                        </div>
+                        <button type="button" onClick={() => handleSubmitClaim(a.id)} className="bg-teal-700 hover:bg-teal-600 text-white px-3 py-1.5 rounded">
+                          Submit Recovery Claim
+                        </button>
+                      </div>
+                    ))}
+                  </section>
+                )}
+
+                {nav === "disputes" && (
+                  <section className="space-y-3 text-xs">
+                    <h2 className="text-base font-semibold">Dispute &amp; Recovery Tracker</h2>
+                    {filteredAudits.length === 0 ? (
+                      <div className="p-8 border border-slate-800 rounded text-center text-slate-400">No disputes match current filters.</div>
+                    ) : (
+                      filteredAudits.map((a) => {
+                        const open = Math.max(0, a.disputeSubmittedMinor - a.recoveredMinor);
+                        return (
+                          <div key={a.id} className="bg-slate-900 border border-slate-800 rounded p-4 flex flex-wrap justify-between items-center gap-3 tabular-nums">
+                            <div className="space-y-1">
+                              <div className="font-semibold">{a.id} — {a.invoiceRef} ({a.status})</div>
+                              <div className="text-slate-400">
+                                Claimed: {formatMinor(a.disputeSubmittedMinor, a.currency)} · Recovered: <span className="text-teal-300">{formatMinor(a.recoveredMinor, a.currency)}</span> · Open Balance: {formatMinor(open, a.currency)}
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              {a.disputeSubmittedMinor === 0 && (
+                                <button type="button" onClick={() => handleSubmitClaim(a.id)} className="bg-slate-800 hover:bg-slate-700 border border-slate-600 px-3 py-1.5 rounded">Submit Claim</button>
+                              )}
+                              <input
+                                aria-label={`Recovery amount ${a.id}`}
+                                value={recoveryInputMap[a.id] ?? ""}
+                                onChange={(e) => setRecoveryInputMap((m) => ({ ...m, [a.id]: e.target.value }))}
+                                placeholder="Cash received"
+                                className="w-28 bg-slate-950 border border-slate-700 rounded px-2 py-1.5 tabular-nums"
+                              />
+                              <button type="button" onClick={() => handleRecordRecovery(a.id)} className="bg-teal-700 hover:bg-teal-600 text-white px-3 py-1.5 rounded">Record Recovery</button>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </section>
+                )}
+
+                {nav === "importer" && (
+                  <section className="space-y-3 text-xs">
+                    <h2 className="text-base font-semibold">CSV / JSON Batch Importer</h2>
+                    <p className="text-slate-400">Paste JSON array or CSV rows (headers: invoiceRef,containerRef,carrier,chargeType,currency,billed,contracted,evidenceRef). Conflicts are quarantined without overwriting.</p>
+                    <textarea value={importPayload} onChange={(e) => setImportPayload(e.target.value)} rows={10} className="w-full bg-slate-950 border border-slate-700 rounded p-3 font-mono" />
+                    <button type="button" onClick={handleBatchImport} className="bg-teal-700 hover:bg-teal-600 text-white px-4 py-2 rounded font-medium">Validate &amp; Import Batch</button>
+                    {importReport && (
+                      <div className="bg-slate-900 border border-slate-800 rounded p-4 space-y-1">
+                        {importReport.error ? (
+                          <div className="text-rose-300">{importReport.error}</div>
+                        ) : (
+                          <>
+                            <div className="text-teal-300">Accepted: {importReport.accepted}</div>
+                            <div className="text-amber-300">Quarantined Conflicts: {importReport.quarantined.length}</div>
+                            {importReport.quarantined.map((q, i) => <div key={i} className="text-amber-200/80">{q.reason}</div>)}
+                            <div className="text-rose-300">Rejected Rows: {importReport.rejected.length}</div>
+                            {importReport.rejected.map((r, i) => <div key={i} className="text-rose-200/80">Row {r.rowNum}: {r.reason}</div>)}
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                {nav === "report" && (
+                  <section className="bg-slate-900 border border-slate-800 rounded p-5 space-y-4 text-xs">
+                    <h2 className="text-base font-semibold">Executive Report (Formula-Safe CSV &amp; Print View)</h2>
+                    <p className="text-slate-300">
+                      Current filter scope: Currency={filters.currency}, Status={filters.status}, Carrier={filters.carrier}, Search=&quot;{filters.search}&quot;, Rows={filteredAudits.length}.
+                    </p>
+                    <div className="flex gap-2">
+                      <button type="button" onClick={exportFilteredCsv} className="bg-teal-700 hover:bg-teal-600 text-white px-3 py-2 rounded">Download Filtered CSV</button>
+                      <button type="button" onClick={() => window.print()} className="bg-slate-800 hover:bg-slate-700 px-3 py-2 rounded">Print / Save PDF</button>
+                    </div>
+                  </section>
+                )}
+
+                {nav === "limits" && (
+                  <section className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+                    <div className="bg-slate-900 border border-slate-800 rounded p-5 space-y-2">
+                      <h2 className="text-base font-semibold">Demo Scope &amp; Production Boundaries</h2>
+                      <p className="text-amber-200">This static preview runs 100% in the browser using <code>localStorage</code>. It is a sales demonstration prototype — not production enterprise software.</p>
+                      <ul className="list-disc pl-5 space-y-1 text-slate-300">
+                        <li>No real authentication, RBAC, or multi-tenant database (RLS).</li>
+                        <li>No private document storage buckets or server-side OCR/PDF/XLSX parsing.</li>
+                        <li>No live ERP, EDI, carrier API, or Stripe billing webhooks.</li>
+                        <li>FX toggle uses hardcoded illustrative rates, never live market feeds.</li>
+                      </ul>
+                    </div>
+                    <div className="bg-slate-900 border border-slate-800 rounded p-5 space-y-2">
+                      <h2 className="text-base font-semibold">Session Activity Log (Non-Immutable)</h2>
+                      <div className="space-y-1.5 max-h-64 overflow-y-auto">
+                        {auditLog.map((l) => (
+                          <div key={l.id} className="border border-slate-800 bg-slate-950 rounded p-2 flex justify-between gap-2">
+                            <span><strong>{l.actor}:</strong> {l.action}</span>
+                            <span className="font-mono text-slate-400">{l.ts}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </section>
+                )}
+              </main>
+            </div>
+          </div>
+        );
+      }
+
+      ReactDOM.createRoot(document.getElementById("root")).render(
+        <ErrorBoundary><App /></ErrorBoundary>
+      );
+    </script>
+  </body>
+</html>
